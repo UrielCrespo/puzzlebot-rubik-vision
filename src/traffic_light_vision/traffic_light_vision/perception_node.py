@@ -44,6 +44,11 @@ class PerceptionNode(Node):
         self.declare_parameter('trap_top_frac', 0.08)
         self.declare_parameter('trap_bottom_frac', 0.65)
 
+        # cambio 2: altura de la punta superior del trapecio dentro del ROI.
+        # 0.0 = la punta llega hasta el tope del ROI (comportamiento original).
+        # 0.35 = la punta empieza al 35% del ROI, recortando la parte mas lejana.
+        self.declare_parameter('trap_top_row_frac', 0.35) # prueba 1 0.35
+
         # ==========================================================
         # Traffic light parameters
         # ==========================================================
@@ -236,6 +241,7 @@ class PerceptionNode(Node):
 
         top_frac = float(self.get_parameter('trap_top_frac').value)
         bottom_frac = float(self.get_parameter('trap_bottom_frac').value)
+        top_row_frac = float(self.get_parameter('trap_top_row_frac').value)
 
         if blur_k % 2 == 0:
             blur_k += 1
@@ -279,9 +285,15 @@ class PerceptionNode(Node):
         bot_x1 = (rw - bot_w) // 2
         bot_x2 = bot_x1 + bot_w
 
+        # cambio 2: la fila Y de los vertices superiores ya no es siempre 0.
+        # top_row_frac=0.0 reproduce el comportamiento original exacto.
+        # top_row_frac=0.35 sube la punta al 35% del ROI, recortando
+        # la zona mas lejana donde la linea suele ser muy delgada o invisible.
+        top_row = int(rh * top_row_frac)
+
         polygon = np.array([
-            [top_x1, 0],
-            [top_x2, 0],
+            [top_x1, top_row],
+            [top_x2, top_row],
             [bot_x2, rh - 1],
             [bot_x1, rh - 1],
         ], dtype=np.int32)
@@ -529,7 +541,6 @@ class PerceptionNode(Node):
             self.get_parameter('traffic_roi_y_max_frac').value
         )
 
-        # Safety normalization in case the launch file sends inverted values.
         if x_max_frac <= x_min_frac:
             x_min_frac, x_max_frac = 0.50, 1.00
 
@@ -549,8 +560,6 @@ class PerceptionNode(Node):
         return x1, y1, x2, y2
 
     def get_dynamic_traffic_roi(self, frame):
-        # The name is kept to avoid changing the rest of the code.
-        # It now returns ONLY the top-right quadrant ROI.
         self.traffic_frame_count += 1
 
         x1, y1, x2, y2 = self.get_traffic_roi_bounds(frame)
@@ -563,9 +572,6 @@ class PerceptionNode(Node):
 
         v = hsv[:, :, 2]
 
-        # Adaptive brightness floor calculated ONLY inside top-right ROI.
-        # This is the important change: room/floor brightness outside the quadrant
-        # no longer changes the traffic-light threshold.
         v_mean = float(np.mean(v))
         v_std = float(np.std(v))
         adaptive_v = int(np.clip(v_mean + 0.55 * v_std, 65, 155))
@@ -826,53 +832,29 @@ class PerceptionNode(Node):
         hsv, red_mask, yellow_mask, green_mask, adaptive_v = self.make_color_masks(roi)
 
         red_best, red_candidates = self.best_color_candidate(
-            red_mask,
-            hsv,
-            'RED',
-            offset_x,
-            offset_y,
-            frame_h,
-            frame_w
+            red_mask, hsv, 'RED', offset_x, offset_y, frame_h, frame_w
         )
 
         yellow_best, yellow_candidates = self.best_color_candidate(
-            yellow_mask,
-            hsv,
-            'YELLOW',
-            offset_x,
-            offset_y,
-            frame_h,
-            frame_w
+            yellow_mask, hsv, 'YELLOW', offset_x, offset_y, frame_h, frame_w
         )
 
         green_best, green_candidates = self.best_color_candidate(
-            green_mask,
-            hsv,
-            'GREEN',
-            offset_x,
-            offset_y,
-            frame_h,
-            frame_w
+            green_mask, hsv, 'GREEN', offset_x, offset_y, frame_h, frame_w
         )
 
         detected, best_candidate = self.choose_traffic_detection(
-            red_best,
-            yellow_best,
-            green_best
+            red_best, yellow_best, green_best
         )
 
         if detected != 'UNKNOWN' and best_candidate is not None:
             gx, gy, gw, gh = best_candidate['global_bbox']
-
             self.last_bbox = (gx, gy, gw, gh)
             self.tracking = True
             self.lost_count = 0
-
         else:
             self.lost_count += 1
-
             max_lost = int(self.get_parameter('max_lost_frames').value)
-
             if self.lost_count > max_lost:
                 self.tracking = False
                 self.last_bbox = None
@@ -962,58 +944,21 @@ class PerceptionNode(Node):
 
         x1, y1, x2, y2 = self.get_traffic_roi_bounds(frame)
 
-        # Draw 4 quadrants.
         mid_x = w // 2
         mid_y = h // 2
 
         cv2.line(vis, (mid_x, 0), (mid_x, h), (255, 255, 255), 1)
         cv2.line(vis, (0, mid_y), (w, mid_y), (255, 255, 255), 1)
 
-        cv2.putText(
-            vis,
-            'Q1 upper-left',
-            (10, 24),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.45,
-            (200, 200, 200),
-            1,
-            cv2.LINE_AA
-        )
+        cv2.putText(vis, 'Q1 upper-left', (10, 24),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (200, 200, 200), 1, cv2.LINE_AA)
+        cv2.putText(vis, 'Q2 TRAFFIC ROI', (mid_x + 10, 24),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.50, (255, 180, 0), 2, cv2.LINE_AA)
+        cv2.putText(vis, 'Q3 line/world', (10, mid_y + 24),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (200, 200, 200), 1, cv2.LINE_AA)
+        cv2.putText(vis, 'Q4 ignored for traffic', (mid_x + 10, mid_y + 24),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (200, 200, 200), 1, cv2.LINE_AA)
 
-        cv2.putText(
-            vis,
-            'Q2 TRAFFIC ROI',
-            (mid_x + 10, 24),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.50,
-            (255, 180, 0),
-            2,
-            cv2.LINE_AA
-        )
-
-        cv2.putText(
-            vis,
-            'Q3 line/world',
-            (10, mid_y + 24),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.45,
-            (200, 200, 200),
-            1,
-            cv2.LINE_AA
-        )
-
-        cv2.putText(
-            vis,
-            'Q4 ignored for traffic',
-            (mid_x + 10, mid_y + 24),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.45,
-            (200, 200, 200),
-            1,
-            cv2.LINE_AA
-        )
-
-        # Highlight actual traffic ROI: upper-right quadrant by default.
         overlay = vis.copy()
         cv2.rectangle(overlay, (x1, y1), (x2 - 1, y2 - 1), (255, 180, 0), -1)
         vis = cv2.addWeighted(overlay, 0.12, vis, 0.88, 0)
@@ -1027,12 +972,10 @@ class PerceptionNode(Node):
         stable_state = data['stable_state']
         action = data['action']
         detected = data['detected']
-
         red_best = data['red_best']
         yellow_best = data['yellow_best']
         green_best = data['green_best']
         best_candidate = data['best_candidate']
-
         red_count, yellow_count, green_count, unknown_count = data['counts']
         adaptive_v = data['adaptive_v']
 
@@ -1042,10 +985,8 @@ class PerceptionNode(Node):
 
         if best_candidate is not None:
             self.draw_candidate(
-                vis,
-                best_candidate,
-                self.color_for_state(best_candidate['label']),
-                3
+                vis, best_candidate,
+                self.color_for_state(best_candidate['label']), 3
             )
 
         r_score = 0 if red_best is None else int(red_best['score'])
@@ -1054,7 +995,6 @@ class PerceptionNode(Node):
 
         panel_color = self.color_for_state(stable_state)
 
-        # Move panel to upper-left so it does not cover the top-right ROI.
         cv2.rectangle(vis, (8, 42), (355, 142), (0, 0, 0), -1)
         cv2.rectangle(vis, (8, 42), (355, 142), panel_color, 2)
 
@@ -1066,20 +1006,10 @@ class PerceptionNode(Node):
         ]
 
         y0 = 62
-
         for i, text in enumerate(lines):
             color = panel_color if i == 0 else (255, 255, 255)
-
-            cv2.putText(
-                vis,
-                text,
-                (16, y0 + i * 22),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.43,
-                color,
-                1,
-                cv2.LINE_AA
-            )
+            cv2.putText(vis, text, (16, y0 + i * 22),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.43, color, 1, cv2.LINE_AA)
 
         return cv2.resize(vis, (640, 480))
 
@@ -1089,10 +1019,7 @@ class PerceptionNode(Node):
 
     def image_callback(self, msg):
         try:
-            frame = self.bridge.imgmsg_to_cv2(
-                msg,
-                desired_encoding='bgr8'
-            )
+            frame = self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
         except Exception as error:
             self.get_logger().error(f'cv_bridge error: {error}')
             return
@@ -1100,13 +1027,9 @@ class PerceptionNode(Node):
         if bool(self.get_parameter('rotate_image').value):
             frame = cv2.rotate(frame, cv2.ROTATE_180)
 
-        # Line processing
         binary, roi_gray, polygon, line_width = self.preprocess_line(frame)
 
-        best_label, labels, centroids, stats = self.detect_line(
-            binary,
-            line_width
-        )
+        best_label, labels, centroids, stats = self.detect_line(binary, line_width)
 
         (
             line_detected,
@@ -1115,12 +1038,7 @@ class PerceptionNode(Node):
             cy_main,
             error_main,
             error_look
-        ) = self.compute_line_errors(
-            best_label,
-            labels,
-            centroids,
-            line_width
-        )
+        ) = self.compute_line_errors(best_label, labels, centroids, line_width)
 
         self.publish_line(line_detected, error_main, error_look)
 
@@ -1138,7 +1056,6 @@ class PerceptionNode(Node):
             error_look=error_look
         )
 
-        # Traffic processing throttled
         traffic_fps = float(self.get_parameter('traffic_process_fps').value)
         traffic_period = 1.0 / traffic_fps if traffic_fps > 0 else 0.1
 
@@ -1146,7 +1063,6 @@ class PerceptionNode(Node):
             self.last_traffic_process_time = self.get_clock().now()
             self.process_traffic(frame)
 
-        # Debug processing throttled
         debug_enabled = bool(self.get_parameter('debug').value)
         debug_fps = float(self.get_parameter('debug_fps').value)
         debug_period = 1.0 / debug_fps if debug_fps > 0 else 0.2
@@ -1155,25 +1071,17 @@ class PerceptionNode(Node):
             self.last_debug_time = self.get_clock().now()
 
             if self.latest_line_debug is not None:
-                self.publish_compressed(
-                    self.line_debug_pub,
-                    self.latest_line_debug
-                )
+                self.publish_compressed(self.line_debug_pub, self.latest_line_debug)
 
             traffic_debug = self.create_traffic_debug(frame)
-            self.publish_compressed(
-                self.traffic_debug_pub,
-                traffic_debug
-            )
+            self.publish_compressed(self.traffic_debug_pub, traffic_debug)
 
-        # Logs
         self.frame_count += 1
 
         if self.frame_count % 30 == 0:
             now = self.get_clock().now()
             dt = (now - self.last_fps_time).nanoseconds / 1e9
             self.last_fps_time = now
-
             fps_real = 30.0 / dt if dt > 0 else 0.0
 
             e_main_txt = 'None' if error_main is None else f'{error_main:.3f}'
