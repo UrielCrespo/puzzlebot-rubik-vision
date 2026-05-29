@@ -34,7 +34,7 @@ class PerceptionNode(Node):
         self.declare_parameter('blur_kernel', 7)
         self.declare_parameter('morph_kernel', 5)
 
-        self.declare_parameter('min_area', 800) # cambio 1, de 400 a 800: fase 1 (linea fantasma)
+        self.declare_parameter('min_area', 400)
         self.declare_parameter('max_area', 100000)
         self.declare_parameter('score_distance_weight', 8.0)
 
@@ -44,21 +44,20 @@ class PerceptionNode(Node):
         self.declare_parameter('trap_top_frac', 0.08)
         self.declare_parameter('trap_bottom_frac', 0.65)
 
-        # cambio 2: altura de la punta superior del trapecio dentro del ROI.
-        # 0.0 = la punta llega hasta el tope del ROI (comportamiento original).
-        # 0.35 = la punta empieza al 35% del ROI, recortando la parte mas lejana.
-        self.declare_parameter('trap_top_row_frac', 0.35) # prueba 1 0.35
+
+        # manejo de altura de trapecio cambio 2
+        self.declare_parameter('trap_top_row_frac', 0.35)
 
         # ==========================================================
         # Traffic light parameters
         # ==========================================================
-        self.declare_parameter('traffic_process_fps', 10.0)
+        self.declare_parameter('traffic_process_fps', 12.0)
 
         # NEW: quadrant-based traffic ROI.
         # Professor constraint: traffic lights are always on the RIGHT.
         # Therefore color thresholding, brightness thresholding and blob scoring
         # are only applied in the upper-right quadrant by default.
-        self.declare_parameter('traffic_roi_x_min_frac', 0.50)
+        self.declare_parameter('traffic_roi_x_min_frac', 0.75)
         self.declare_parameter('traffic_roi_x_max_frac', 1.00)
         self.declare_parameter('traffic_roi_y_min_frac', 0.00)
         self.declare_parameter('traffic_roi_y_max_frac', 0.50)
@@ -72,19 +71,26 @@ class PerceptionNode(Node):
         # These should match the upper-right quadrant by default.
         self.declare_parameter('traffic_max_center_y_frac', 0.52)
         self.declare_parameter('traffic_min_center_y_frac', 0.00)
-        self.declare_parameter('traffic_min_center_x_frac', 0.50)
+        self.declare_parameter('traffic_min_center_x_frac', 0.75)
         self.declare_parameter('traffic_max_center_x_frac', 1.00)
 
         # Minimum scores after improved scoring.
-        self.declare_parameter('min_score_red', 45.0)
-        self.declare_parameter('min_score_yellow', 18.0)
-        self.declare_parameter('min_score_green', 35.0)
+        self.declare_parameter('min_score_red', 55.0)
+        self.declare_parameter('min_score_yellow', 28.0)
+        self.declare_parameter('min_score_green', 45.0)
+
+        # Brightness focus: rejects colored classroom objects that are not active LEDs.
+        self.declare_parameter('traffic_bright_percentile', 92.0)
+        self.declare_parameter('traffic_min_v_floor', 95.0)
+        self.declare_parameter('traffic_min_candidate_mean_v', 105.0)
+        self.declare_parameter('traffic_min_candidate_peak_v', 145.0)
+        self.declare_parameter('traffic_min_candidate_bright_ratio', 0.20)
 
         # Blob filtering
         self.declare_parameter('traffic_min_area', 12.0)
-        self.declare_parameter('traffic_max_area', 6000.0)
-        self.declare_parameter('traffic_min_circularity', 0.10)
-        self.declare_parameter('traffic_min_fill_ratio', 0.12)
+        self.declare_parameter('traffic_max_area', 3500.0)
+        self.declare_parameter('traffic_min_circularity', 0.12)
+        self.declare_parameter('traffic_min_fill_ratio', 0.14)
         self.declare_parameter('traffic_max_aspect_ratio', 3.2)
 
         # Dynamic ROI compatibility. Not used for narrowing the quadrant anymore,
@@ -241,7 +247,9 @@ class PerceptionNode(Node):
 
         top_frac = float(self.get_parameter('trap_top_frac').value)
         bottom_frac = float(self.get_parameter('trap_bottom_frac').value)
+
         top_row_frac = float(self.get_parameter('trap_top_row_frac').value)
+        top_row = int(rh * top_row_frac)
 
         if blur_k % 2 == 0:
             blur_k += 1
@@ -284,12 +292,6 @@ class PerceptionNode(Node):
 
         bot_x1 = (rw - bot_w) // 2
         bot_x2 = bot_x1 + bot_w
-
-        # cambio 2: la fila Y de los vertices superiores ya no es siempre 0.
-        # top_row_frac=0.0 reproduce el comportamiento original exacto.
-        # top_row_frac=0.35 sube la punta al 35% del ROI, recortando
-        # la zona mas lejana donde la linea suele ser muy delgada o invisible.
-        top_row = int(rh * top_row_frac)
 
         polygon = np.array([
             [top_x1, top_row],
@@ -541,6 +543,7 @@ class PerceptionNode(Node):
             self.get_parameter('traffic_roi_y_max_frac').value
         )
 
+        # Safety normalization in case the launch file sends inverted values.
         if x_max_frac <= x_min_frac:
             x_min_frac, x_max_frac = 0.50, 1.00
 
@@ -560,6 +563,8 @@ class PerceptionNode(Node):
         return x1, y1, x2, y2
 
     def get_dynamic_traffic_roi(self, frame):
+        # The name is kept to avoid changing the rest of the code.
+        # It now returns ONLY the top-right quadrant ROI.
         self.traffic_frame_count += 1
 
         x1, y1, x2, y2 = self.get_traffic_roi_bounds(frame)
@@ -572,19 +577,33 @@ class PerceptionNode(Node):
 
         v = hsv[:, :, 2]
 
+        # Adaptive brightness floor calculated ONLY inside the selected traffic ROI.
+        # The percentile makes the detector focus on bright LED-like regions instead
+        # of normal colored classroom objects.
         v_mean = float(np.mean(v))
         v_std = float(np.std(v))
-        adaptive_v = int(np.clip(v_mean + 0.55 * v_std, 65, 155))
+        bright_percentile = float(self.get_parameter('traffic_bright_percentile').value)
+        min_v_floor = float(self.get_parameter('traffic_min_v_floor').value)
+        v_perc = float(np.percentile(v, bright_percentile))
 
+        adaptive_v = int(np.clip(
+            max(min_v_floor, v_mean + 0.65 * v_std, v_perc - 4.0),
+            70,
+            210
+        ))
+
+        # HSV color masks. Ranges are still tolerant because LED centers can saturate
+        # toward white, but the bright mask below prevents normal colored objects from
+        # becoming candidates.
         red_mask_1 = cv2.inRange(
             hsv,
-            np.array([0, 55, 80]),
-            np.array([13, 255, 255])
+            np.array([0, 50, 70]),
+            np.array([14, 255, 255])
         )
 
         red_mask_2 = cv2.inRange(
             hsv,
-            np.array([166, 55, 80]),
+            np.array([166, 50, 70]),
             np.array([179, 255, 255])
         )
 
@@ -592,16 +611,17 @@ class PerceptionNode(Node):
 
         yellow_mask = cv2.inRange(
             hsv,
-            np.array([10, 35, 70]),
-            np.array([45, 255, 255])
+            np.array([10, 32, 70]),
+            np.array([47, 255, 255])
         )
 
         green_mask = cv2.inRange(
             hsv,
-            np.array([38, 35, 65]),
-            np.array([105, 255, 255])
+            np.array([38, 32, 65]),
+            np.array([108, 255, 255])
         )
 
+        # Bright active-light mask. This is the main classroom-noise rejection step.
         bright_mask = cv2.inRange(
             hsv,
             np.array([0, 0, adaptive_v]),
@@ -615,6 +635,8 @@ class PerceptionNode(Node):
         red_mask = self.clean_mask(red_mask)
         yellow_mask = self.clean_mask(yellow_mask)
         green_mask = self.clean_mask(green_mask)
+
+        self.current_traffic_vthr = adaptive_v
 
         return hsv, red_mask, yellow_mask, green_mask, adaptive_v
 
@@ -687,12 +709,33 @@ class PerceptionNode(Node):
         mean_v = cv2.mean(v_channel, mask=blob_mask)[0]
         mean_s = cv2.mean(s_channel, mask=blob_mask)[0]
 
+        blob_pixels = v_channel[blob_mask > 0]
+        if blob_pixels.size == 0:
+            return None
+
+        peak_v = float(np.max(blob_pixels))
+        vthr = float(getattr(self, 'current_traffic_vthr', 110.0))
+        bright_ratio = float(np.count_nonzero(blob_pixels >= vthr)) / float(blob_pixels.size)
+
+        min_mean_v = float(self.get_parameter('traffic_min_candidate_mean_v').value)
+        min_peak_v = float(self.get_parameter('traffic_min_candidate_peak_v').value)
+        min_bright_ratio = float(self.get_parameter('traffic_min_candidate_bright_ratio').value)
+
+        # Reject colored but non-bright objects such as tables, bags, posters, etc.
+        if mean_v < min_mean_v and peak_v < min_peak_v:
+            return None
+
+        if bright_ratio < min_bright_ratio:
+            return None
+
         score = (
             np.sqrt(area)
-            * (mean_v / 255.0) ** 1.8
-            * (0.45 + 0.55 * (mean_s / 255.0))
+            * (mean_v / 255.0) ** 2.2
+            * (peak_v / 255.0) ** 1.2
+            * (0.35 + 0.65 * (mean_s / 255.0))
             * (0.55 + 0.45 * circularity)
             * (0.60 + 0.40 * fill_ratio)
+            * (0.55 + 0.45 * bright_ratio)
             * 100.0
         )
 
@@ -703,6 +746,8 @@ class PerceptionNode(Node):
             'area': area,
             'mean_v': mean_v,
             'mean_s': mean_s,
+            'peak_v': peak_v,
+            'bright_ratio': bright_ratio,
             'circularity': circularity,
             'fill_ratio': fill_ratio,
             'score': score,
@@ -832,29 +877,53 @@ class PerceptionNode(Node):
         hsv, red_mask, yellow_mask, green_mask, adaptive_v = self.make_color_masks(roi)
 
         red_best, red_candidates = self.best_color_candidate(
-            red_mask, hsv, 'RED', offset_x, offset_y, frame_h, frame_w
+            red_mask,
+            hsv,
+            'RED',
+            offset_x,
+            offset_y,
+            frame_h,
+            frame_w
         )
 
         yellow_best, yellow_candidates = self.best_color_candidate(
-            yellow_mask, hsv, 'YELLOW', offset_x, offset_y, frame_h, frame_w
+            yellow_mask,
+            hsv,
+            'YELLOW',
+            offset_x,
+            offset_y,
+            frame_h,
+            frame_w
         )
 
         green_best, green_candidates = self.best_color_candidate(
-            green_mask, hsv, 'GREEN', offset_x, offset_y, frame_h, frame_w
+            green_mask,
+            hsv,
+            'GREEN',
+            offset_x,
+            offset_y,
+            frame_h,
+            frame_w
         )
 
         detected, best_candidate = self.choose_traffic_detection(
-            red_best, yellow_best, green_best
+            red_best,
+            yellow_best,
+            green_best
         )
 
         if detected != 'UNKNOWN' and best_candidate is not None:
             gx, gy, gw, gh = best_candidate['global_bbox']
+
             self.last_bbox = (gx, gy, gw, gh)
             self.tracking = True
             self.lost_count = 0
+
         else:
             self.lost_count += 1
+
             max_lost = int(self.get_parameter('max_lost_frames').value)
+
             if self.lost_count > max_lost:
                 self.tracking = False
                 self.last_bbox = None
@@ -903,7 +972,7 @@ class PerceptionNode(Node):
         g_score = 0 if green_best is None else int(green_best['score'])
 
         log = (
-            f'TRAFFIC TOP_RIGHT raw={detected} stable={stable_state} action={action} | '
+            f'TRAFFIC RIGHT_ROI raw={detected} stable={stable_state} action={action} | '
             f'R={r_score} Y={y_score} G={g_score} | '
             f'tracking={self.tracking} lost={self.lost_count} Vthr={adaptive_v}'
         )
@@ -944,25 +1013,41 @@ class PerceptionNode(Node):
 
         x1, y1, x2, y2 = self.get_traffic_roi_bounds(frame)
 
+        # Make the selected ROI obvious: darken everything else.
+        dark = (vis * 0.35).astype(np.uint8)
+        dark[y1:y2, x1:x2] = vis[y1:y2, x1:x2]
+        vis = dark
+
+        # Draw 4 quadrants.
         mid_x = w // 2
         mid_y = h // 2
-
         cv2.line(vis, (mid_x, 0), (mid_x, h), (255, 255, 255), 1)
         cv2.line(vis, (0, mid_y), (w, mid_y), (255, 255, 255), 1)
 
-        cv2.putText(vis, 'Q1 upper-left', (10, 24),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (200, 200, 200), 1, cv2.LINE_AA)
-        cv2.putText(vis, 'Q2 TRAFFIC ROI', (mid_x + 10, 24),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.50, (255, 180, 0), 2, cv2.LINE_AA)
-        cv2.putText(vis, 'Q3 line/world', (10, mid_y + 24),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (200, 200, 200), 1, cv2.LINE_AA)
-        cv2.putText(vis, 'Q4 ignored for traffic', (mid_x + 10, mid_y + 24),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (200, 200, 200), 1, cv2.LINE_AA)
+        # Highlight actual traffic ROI. Default is now the right-most upper zone.
+        cv2.rectangle(vis, (x1, y1), (x2 - 1, y2 - 1), (0, 255, 0), 3)
 
-        overlay = vis.copy()
-        cv2.rectangle(overlay, (x1, y1), (x2 - 1, y2 - 1), (255, 180, 0), -1)
-        vis = cv2.addWeighted(overlay, 0.12, vis, 0.88, 0)
-        cv2.rectangle(vis, (x1, y1), (x2 - 1, y2 - 1), (255, 180, 0), 3)
+        cv2.putText(
+            vis,
+            'ACTIVE TRAFFIC ROI: RIGHT-TOP ZONE',
+            (x1 + 8, y1 + 26),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.48,
+            (0, 255, 0),
+            2,
+            cv2.LINE_AA
+        )
+
+        cv2.putText(
+            vis,
+            f'x:{x1}-{x2} y:{y1}-{y2}',
+            (x1 + 8, y1 + 48),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.42,
+            (0, 255, 0),
+            1,
+            cv2.LINE_AA
+        )
 
         if self.latest_traffic_debug is None:
             return cv2.resize(vis, (640, 480))
@@ -972,10 +1057,12 @@ class PerceptionNode(Node):
         stable_state = data['stable_state']
         action = data['action']
         detected = data['detected']
+
         red_best = data['red_best']
         yellow_best = data['yellow_best']
         green_best = data['green_best']
         best_candidate = data['best_candidate']
+
         red_count, yellow_count, green_count, unknown_count = data['counts']
         adaptive_v = data['adaptive_v']
 
@@ -985,8 +1072,10 @@ class PerceptionNode(Node):
 
         if best_candidate is not None:
             self.draw_candidate(
-                vis, best_candidate,
-                self.color_for_state(best_candidate['label']), 3
+                vis,
+                best_candidate,
+                self.color_for_state(best_candidate['label']),
+                3
             )
 
         r_score = 0 if red_best is None else int(red_best['score'])
@@ -995,21 +1084,34 @@ class PerceptionNode(Node):
 
         panel_color = self.color_for_state(stable_state)
 
-        cv2.rectangle(vis, (8, 42), (355, 142), (0, 0, 0), -1)
-        cv2.rectangle(vis, (8, 42), (355, 142), panel_color, 2)
+        # Compact panel. It is still outside the ROI when possible, but not critical
+        # because the panel is debug-only and does not affect processing.
+        cv2.rectangle(vis, (8, 42), (335, 164), (0, 0, 0), -1)
+        cv2.rectangle(vis, (8, 42), (335, 164), panel_color, 2)
 
         lines = [
             f'{stable_state} | {action}',
             f'raw:{detected} Vthr:{adaptive_v}',
             f'Score R:{r_score} Y:{y_score} G:{g_score}',
-            f'ROI: upper-right only | Buf R:{red_count} Y:{yellow_count} G:{green_count} U:{unknown_count}',
+            f'Buf R:{red_count} Y:{yellow_count} G:{green_count} U:{unknown_count}',
+            f'ROI x:{x1}-{x2} y:{y1}-{y2}',
         ]
 
         y0 = 62
+
         for i, text in enumerate(lines):
             color = panel_color if i == 0 else (255, 255, 255)
-            cv2.putText(vis, text, (16, y0 + i * 22),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.43, color, 1, cv2.LINE_AA)
+
+            cv2.putText(
+                vis,
+                text,
+                (16, y0 + i * 20),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.40,
+                color,
+                1,
+                cv2.LINE_AA
+            )
 
         return cv2.resize(vis, (640, 480))
 
@@ -1019,7 +1121,10 @@ class PerceptionNode(Node):
 
     def image_callback(self, msg):
         try:
-            frame = self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
+            frame = self.bridge.imgmsg_to_cv2(
+                msg,
+                desired_encoding='bgr8'
+            )
         except Exception as error:
             self.get_logger().error(f'cv_bridge error: {error}')
             return
@@ -1027,9 +1132,13 @@ class PerceptionNode(Node):
         if bool(self.get_parameter('rotate_image').value):
             frame = cv2.rotate(frame, cv2.ROTATE_180)
 
+        # Line processing
         binary, roi_gray, polygon, line_width = self.preprocess_line(frame)
 
-        best_label, labels, centroids, stats = self.detect_line(binary, line_width)
+        best_label, labels, centroids, stats = self.detect_line(
+            binary,
+            line_width
+        )
 
         (
             line_detected,
@@ -1038,7 +1147,12 @@ class PerceptionNode(Node):
             cy_main,
             error_main,
             error_look
-        ) = self.compute_line_errors(best_label, labels, centroids, line_width)
+        ) = self.compute_line_errors(
+            best_label,
+            labels,
+            centroids,
+            line_width
+        )
 
         self.publish_line(line_detected, error_main, error_look)
 
@@ -1056,6 +1170,7 @@ class PerceptionNode(Node):
             error_look=error_look
         )
 
+        # Traffic processing throttled
         traffic_fps = float(self.get_parameter('traffic_process_fps').value)
         traffic_period = 1.0 / traffic_fps if traffic_fps > 0 else 0.1
 
@@ -1063,6 +1178,7 @@ class PerceptionNode(Node):
             self.last_traffic_process_time = self.get_clock().now()
             self.process_traffic(frame)
 
+        # Debug processing throttled
         debug_enabled = bool(self.get_parameter('debug').value)
         debug_fps = float(self.get_parameter('debug_fps').value)
         debug_period = 1.0 / debug_fps if debug_fps > 0 else 0.2
@@ -1071,17 +1187,25 @@ class PerceptionNode(Node):
             self.last_debug_time = self.get_clock().now()
 
             if self.latest_line_debug is not None:
-                self.publish_compressed(self.line_debug_pub, self.latest_line_debug)
+                self.publish_compressed(
+                    self.line_debug_pub,
+                    self.latest_line_debug
+                )
 
             traffic_debug = self.create_traffic_debug(frame)
-            self.publish_compressed(self.traffic_debug_pub, traffic_debug)
+            self.publish_compressed(
+                self.traffic_debug_pub,
+                traffic_debug
+            )
 
+        # Logs
         self.frame_count += 1
 
         if self.frame_count % 30 == 0:
             now = self.get_clock().now()
             dt = (now - self.last_fps_time).nanoseconds / 1e9
             self.last_fps_time = now
+
             fps_real = 30.0 / dt if dt > 0 else 0.0
 
             e_main_txt = 'None' if error_main is None else f'{error_main:.3f}'
